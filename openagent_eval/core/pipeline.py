@@ -48,6 +48,12 @@ class PipelineResult:
     errors: list[dict[str, Any]] = field(default_factory=list)
 
 
+@dataclass
+class _CacheStats:
+    hits: int = 0
+    misses: int = 0
+
+
 class Pipeline:
     """Evaluation pipeline that orchestrates the evaluation process."""
 
@@ -76,8 +82,6 @@ class Pipeline:
         self._k = self._resolve_k()
         self._retriever_supports_ground_truth_contexts: bool | None = None
         self._cache = ResponseCache(cache_dir=config.cache_dir, enabled=config.cache)
-        self._cache_hits = 0
-        self._cache_misses = 0
 
     # ------------------------------------------------------------------ #
     # Public API                                                          #
@@ -92,19 +96,20 @@ class Pipeline:
         Returns:
             PipelineResult with evaluation results and summary.
         """
-        self._cache_hits = 0
-        self._cache_misses = 0
+        cache_stats = _CacheStats()
         result = PipelineResult()
         items = list(dataset)
 
-        coroutines = [self._evaluate_item(item, result) for item in items]
+        coroutines = [self._evaluate_item(item, result, cache_stats) for item in items]
 
         if self.config.parallel and self._executor is not None and len(coroutines) > 1:
             result.results = await self._executor.gather(coroutines)
         else:
             result.results = [await coro for coro in coroutines]
 
-        result.summary = self._compute_summary(result.results, result.errors)
+        result.summary = self._compute_summary(
+            result.results, result.errors, cache_stats
+        )
         return result
 
     # ------------------------------------------------------------------ #
@@ -112,7 +117,10 @@ class Pipeline:
     # ------------------------------------------------------------------ #
 
     async def _evaluate_item(
-        self, item: dict[str, Any], result: PipelineResult
+        self,
+        item: dict[str, Any],
+        result: PipelineResult,
+        cache_stats: _CacheStats | None = None,
     ) -> EvaluationResult:
         """Evaluate a single dataset item end-to-end.
 
@@ -130,7 +138,7 @@ class Pipeline:
 
             # 2. Generation
             answer, token_usage, latency_ms = await self._generate(
-                question, contexts, ground_truth
+                question, contexts, ground_truth, cache_stats
             )
 
             # 3. Metrics
@@ -269,7 +277,11 @@ class Pipeline:
         return []
 
     async def _generate(
-        self, question: str, contexts: list[str], ground_truth: str | None
+        self,
+        question: str,
+        contexts: list[str],
+        ground_truth: str | None,
+        cache_stats: _CacheStats | None = None,
     ) -> tuple[str, Any, float | None]:
         """Generate an answer for a question using the configured LLM."""
         prompt = self._build_prompt(question, contexts)
@@ -283,12 +295,16 @@ class Pipeline:
             getattr(self._llm, "model_name", None) or self.config.llm.model or ""
         )
 
-        if self.config.cache:
+        settings = self._cache_settings(ground_truth) if self.config.cache else None
+        if settings is not None:
             start = time.perf_counter()
-            cached = self._cache.get(provider_name, model_name, prompt)
+            cached = self._cache.get(
+                provider_name, model_name, prompt, settings=settings
+            )
             if cached is not None:
                 cached_content, _ = cached
-                self._cache_hits += 1
+                if cache_stats is not None:
+                    cache_stats.hits += 1
                 hit_latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
                 # Cache hits consume zero fresh LLM API tokens.
                 return (
@@ -296,21 +312,41 @@ class Pipeline:
                     TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
                     hit_latency_ms,
                 )
-            self._cache_misses += 1
+            if cache_stats is not None:
+                cache_stats.misses += 1
 
         response = await self._llm.generate_with_usage(
             prompt, ground_truth=ground_truth
         )
-        if self.config.cache:
-            self._cache.set(
-                provider_name,
-                model_name,
-                prompt,
-                response.content,
-                usage=response.usage,
-                latency_ms=response.latency_ms,
-            )
+        if settings is not None:
+            try:
+                self._cache.set(
+                    provider_name,
+                    model_name,
+                    prompt,
+                    response.content,
+                    usage=response.usage,
+                    latency_ms=response.latency_ms,
+                    settings=settings,
+                )
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning(
+                    "Could not write response cache in %s (%s)",
+                    self._cache.cache_dir,
+                    type(exc).__name__,
+                )
         return response.content, response.usage, response.latency_ms
+
+    def _cache_settings(self, ground_truth: str | None) -> dict[str, Any]:
+        """Collect generation defaults from the configured or injected provider."""
+        settings: dict[str, Any] = {"ground_truth": ground_truth}
+        for name in ("temperature", "max_tokens"):
+            default = getattr(self.config.llm, name)
+            value = getattr(self._llm, name, getattr(self._llm, f"_{name}", default))
+            settings[name] = (
+                value if value is None or isinstance(value, (int, float)) else default
+            )
+        return settings
 
     def _run_metrics(
         self,
@@ -386,13 +422,17 @@ class Pipeline:
             return 5
 
     def _compute_summary(
-        self, results: list[EvaluationResult], errors: list[dict[str, Any]]
+        self,
+        results: list[EvaluationResult],
+        errors: list[dict[str, Any]],
+        cache_stats: _CacheStats,
     ) -> dict[str, Any]:
         """Compute summary statistics from evaluation results.
 
         Args:
             results: List of evaluation results.
             errors: List of per-item errors recorded during execution.
+            cache_stats: Cache hits and misses for this execution.
 
         Returns:
             Summary statistics dictionary.
@@ -422,9 +462,9 @@ class Pipeline:
         ]
         avg_latency = sum(latencies) / len(latencies) if latencies else None
 
-        total_cache_lookups = self._cache_hits + self._cache_misses
+        total_cache_lookups = cache_stats.hits + cache_stats.misses
         cache_hit_rate = (
-            self._cache_hits / total_cache_lookups if total_cache_lookups > 0 else 0.0
+            cache_stats.hits / total_cache_lookups if total_cache_lookups > 0 else 0.0
         )
 
         return {
@@ -433,7 +473,7 @@ class Pipeline:
             "metrics": metric_averages,
             "total_tokens": total_tokens,
             "average_latency_ms": avg_latency,
-            "cache_hits": self._cache_hits,
-            "cache_misses": self._cache_misses,
+            "cache_hits": cache_stats.hits,
+            "cache_misses": cache_stats.misses,
             "cache_hit_rate": cache_hit_rate,
         }

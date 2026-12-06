@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Added
 
-- Add local disk LLM response caching with configurable storage and cache hit/miss reporting. (#343) (@Muzaqil555)
+- Add local disk LLM response caching with request-specific keys, isolated storage, and per-run hit/miss reporting. (#343, #393) (@Muzaqil555)
 
 ### Changed
 
