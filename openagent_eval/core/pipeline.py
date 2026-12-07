@@ -81,7 +81,8 @@ class Pipeline:
         self._executor = executor
         self._k = self._resolve_k()
         self._retriever_supports_ground_truth_contexts: bool | None = None
-        self._cache = ResponseCache(cache_dir=config.cache_dir, enabled=config.cache)
+        # Generation checks the current config before using the cache.
+        self._cache = ResponseCache(cache_dir=config.cache_dir)
 
     # ------------------------------------------------------------------ #
     # Public API                                                          #

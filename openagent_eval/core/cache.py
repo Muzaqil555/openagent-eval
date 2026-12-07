@@ -74,9 +74,9 @@ class ResponseCache:
         )
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or "content" not in raw:
+            if not isinstance(raw, dict) or not isinstance(raw.get("content"), str):
                 return None
-            content = str(raw["content"])
+            content = raw["content"]
             usage_data = raw.get("usage")
             usage = TokenUsage(**usage_data) if isinstance(usage_data, dict) else None
             return content, usage

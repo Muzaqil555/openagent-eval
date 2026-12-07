@@ -88,6 +88,24 @@ class TestResponseCacheUnit:
         assert not target.exists()
         assert cache.get("openai", "gpt-4o", "hi") is None
 
+    @pytest.mark.parametrize(
+        ("payload", "expected"),
+        [
+            ('{"content": null}', None),
+            ('{"content": []}', None),
+            ('{"content": {}}', None),
+            ('{"content": ""}', ("", None)),
+        ],
+    )
+    def test_cache_validates_content_type(
+        self, tmp_path: Path, payload: str, expected: tuple[str, None] | None
+    ) -> None:
+        cache = ResponseCache(cache_dir=tmp_path)
+        key = cache.build_key("openai", "gpt-4o", "hello")
+        cache.cache_dir.mkdir()
+        (cache.cache_dir / f"{key}.json").write_text(payload, encoding="utf-8")
+        assert cache.get("openai", "gpt-4o", "hello") == expected
+
     def test_clear_deletes_entries(self, tmp_path: Path) -> None:
         cache = ResponseCache(cache_dir=tmp_path)
         cache.set("openai", "gpt-4o", "p1", "a1")
@@ -102,15 +120,40 @@ class TestResponseCacheUnit:
         assert cache.get("openai", "gpt-4o", "p1") is None
 
 
-def _pipeline(tmp_path: Path, llm: Any, *, temperature: float = 0.1) -> Pipeline:
+def _pipeline(
+    tmp_path: Path, llm: Any, *, temperature: float = 0.1, cache: bool = True
+) -> Pipeline:
     return Pipeline(
         Config(
             dataset=DatasetConfig(path="unused.json"),
             llm=LLMConfig(provider="mock", model="test", temperature=temperature),
+            cache=cache,
             cache_dir=str(tmp_path),
         ),
         llm=llm,
     )
+
+
+async def test_cache_toggle_controls_lookups_and_writes(tmp_path: Path) -> None:
+    llm = _CountingStubLLM(delay_seconds=0)
+    pipeline = _pipeline(tmp_path, llm, cache=False)
+    rows = [{"question": "q"}]
+    disabled = await pipeline.execute(rows)
+    assert disabled.summary["cache_misses"] == 0
+    assert not (tmp_path / "responses-v2").exists()
+
+    pipeline.config.cache = True
+    cold = await pipeline.execute(rows)
+    warm = await pipeline.execute(rows)
+    assert cold.summary["cache_misses"] == 1
+    assert warm.summary["cache_hits"] == 1
+    assert warm.results[0].answer == cold.results[0].answer
+    assert llm.calls == 2
+
+    pipeline.config.cache = False
+    disabled = await pipeline.execute(rows)
+    assert disabled.summary["cache_hits"] == 0
+    assert llm.calls == 3
 
 
 async def test_cache_write_failure_preserves_provider_response(tmp_path: Path) -> None:

@@ -184,6 +184,15 @@ async def test_full_pipeline_generates_all_report_formats(
     json_answers = [item["answer"] for item in payload["results"]]
     assert json_answers == [SENTINEL_0, SENTINEL_1]
 
+    warm_report = await engine.run(dataset_dicts)
+    warm_export = JSONReport().generate_to_file(
+        warm_report, Path(mock_config.dataset.path).parent / "warm-report.json"
+    )
+    warm_summary = json.loads(warm_export.read_text(encoding="utf-8"))["summary"]
+    assert warm_summary["cache_hits"] == 2
+    assert warm_summary["cache_misses"] == 0
+    assert warm_summary["cache_hit_rate"] == 1.0
+
     engine.shutdown()
 
 
